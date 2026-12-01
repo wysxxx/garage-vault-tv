@@ -16,10 +16,10 @@ function findSource(list, id) {
     return entry;
 }
 
-async function cms(source, params) {
+async function cms(source, params, deadline) {
     const url = new URL(source.url);
     Object.keys(params).forEach(k => {if (params[k] !== '') url.searchParams.set(k, params[k]);});
-    const doc = await readDocument(url.href, true);
+    const doc = await readDocument(url.href, true, 0, deadline);
     let result;
     try { result = JSON.parse(doc.body); } catch (_) { throw new Error('片源没有返回有效的节目数据。'); }
     if (!result || typeof result!=='object') throw Error('片源没有返回有效的节目数据。');
@@ -222,6 +222,24 @@ async function streamQuality(p) {
 }
 
 
+const editionLookups=new Map();
+function cancelEditions(p) {
+    const lookup=editionLookups.get(p.requestId);
+    if (lookup) lookup.cancelled=true;
+    return {cancelled:!!lookup};
+}
+
+async function editionPage(source,title,page,lookup) {
+    const check=()=>{
+        if (lookup.cancelled) throw Error('已取消片源匹配。');
+        if (Date.now()>=lookup.deadline) throw Error('片源匹配超时，请重试。');
+    };
+    check();
+    const result=await cms(source,{ac:'detail',wd:title,pg:String(page)},Math.min(lookup.deadline,Date.now()+11000));
+    check();
+    return result;
+}
+
 function normalizedTitle(text) {
     return cleanText(text,150).normalize('NFKC').toLowerCase().replace(/[\s·•.。:：、，,！!？?'“”‘’《》()（）\-—]/g,'');
 }
@@ -238,8 +256,17 @@ async function lookupEditions(p,artworkOnly,cached) {
     const id=String(p.subject || ''), title=cleanText(p.title,120);
     const year=(String(p.year || '').match(/^(?:18|19|20)\d{2}(?!\d)/) || [''])[0];
     if ((id && !/^[1-9]\d{0,13}$/.test(id)) || !title) throw Error('节目资料不完整。');
+    // All requests in this lookup, including redirects, share the same deadline.
+    const limit=Date.now()+44000;
+    const requestId=typeof p.requestId==='string' && /^[a-z0-9-]{1,60}$/.test(p.requestId) ? p.requestId : '';
+    const hasDeadline=Number.isFinite(p.deadline);
+    const lookup={cancelled:false,deadline:hasDeadline ? Math.min(limit,p.deadline) : limit};
+    if (requestId) {
+        if (editionLookups.has(requestId)) throw Error('片源匹配已在进行。');
+        editionLookups.set(requestId,lookup);
+    }
     return cached(JSON.stringify(['editions',source.id,id,title,year,p.family || '',knownCategories(source)?.revision || 0]),180000,async()=>{
-        const result=await cms(source,{ac:'detail',wd:title,pg:'1'});
+        const result=await editionPage(source,title,1,lookup);
         function matches(rows) {return rows.map(row=>{
             const movie=card(source,row);
             const db=Number(row.vod_douban_id);
@@ -254,7 +281,7 @@ async function lookupEditions(p,artworkOnly,cached) {
             return {...movie,match,playable:!!match && hasDirect(source,row)};
         }).filter(m=>m.id && m.title);}
         const found=new Map();
-        let playable=false;
+        let playable=false,partial=false;
         function collect(rows) {
             for (const item of matches(rows)) {
                 if (!item.match) continue;
@@ -265,22 +292,33 @@ async function lookupEditions(p,artworkOnly,cached) {
                 playable=playable || item.playable;
             }
         }
+        async function loadMore(term,page) {
+            try {return await editionPage(source,term,page,lookup);}
+            catch(error) {
+                if (lookup.cancelled) throw error;
+                partial=true;
+                return null;
+            }
+        }
         const foundEnough=()=>artworkOnly ? found.size>0 : playable;
         collect(result.list);
         if (!foundEnough()) {
             const pages=Math.min(3,Number(result.pagecount) || 1);
             for (let page=2;page<=pages && !foundEnough();page++) {
-                const next=await cms(source,{ac:'detail',wd:title,pg:String(page)});
+                const next=await loadMore(title,page);
+                if (!next) break;
                 collect(next.list);
             }
         }
         const head=title.split(/[\s:：·•]+/)[0];
-        if (!foundEnough() && head!==title && head.length>=2) {
-            const more=await cms(source,{ac:'detail',wd:head,pg:'1'}).catch(()=>null);
+        if (!partial && !foundEnough() && head!==title && head.length>=2) {
+            const more=await loadMore(head,1);
             if (more) collect(more.list);
         }
         const exact=[...found.values()];
-        return {items:exact, confirmed:exact.length===1};
+        return {items:exact,confirmed:!partial && exact.length===1,...(partial?{partial:true}:{})};
+    },result=>!result.partial,requestId || hasDeadline ? lookup : undefined).finally(()=>{
+        if (requestId) editionLookups.delete(requestId);
     });
 }
 
@@ -290,8 +328,8 @@ const emptyPosters=new Set([
     "https://www.mdzypic.com/upload/vod/20260723-1/c906a7b6a7404f29bcbae67146f39d03.jpg",
     "https://www.mdzypic.com/upload/vod/20261027-1/49489e4cce6f2b59c3a18bcd4e2806f4.jpg"
 ]);
-function cachePosterEditions(key, lifetime, load) {
-    return cached('poster:'+key,lifetime,load);
+function cachePosterEditions(key,lifetime,load,keep,pendingKey) {
+    return cached('poster:'+key,lifetime,load,keep,pendingKey);
 }
 async function poster(p) {
     const preferred=findSource(sites,p.source), start=positive(p.next,1,5)-1;
@@ -299,14 +337,16 @@ async function poster(p) {
     const key=JSON.stringify([preferred.id,String(p.subject),String(p.year || ''),cleanText(p.title,120),p.family || '',start]);
     const hit=posterCache.get(key);
     if(hit && Date.now()<hit.until) return hit.data;
-    let data={url:'',next:0};
+    let data={url:'',next:0},partial=false;
     for(let i=start;i<choices.length;i++) {
         let result;
         try {result=await lookupEditions({...p,source:choices[i].id},true,cachePosterEditions);} catch (_) {continue;}
+        partial=partial || !!result.partial;
         const edition=result.items.find(m=>m.match && m.picture && !emptyPosters.has(m.picture) &&
             !/(^|\.)(doubanio|douban)\.com$/i.test(new URL(m.picture).hostname));
         if(edition) {data={url:edition.picture,next:i+1<choices.length ? i+2 : 0};break;}
     }
+    if (partial && !data.url) return data;
     posterCache.delete(key);posterCache.set(key,{data,until:Date.now()+(data.url?86400000:900000)});
     if(posterCache.size>400)posterCache.delete(posterCache.keys().next().value);
     return data;
@@ -374,4 +414,4 @@ function sources() {
     return {sites:names(sites),live:names(live),defaultSource:preferred.id};
 }
 
-module.exports={sources,browse,sourcePage,detail,editions,streamQuality,poster,livePage,...discovery};
+module.exports={sources,browse,sourcePage,detail,editions,cancelEditions,streamQuality,poster,livePage,...discovery};

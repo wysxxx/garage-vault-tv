@@ -30,18 +30,18 @@ function publicHttp(value, base) {
     } catch (_) { return ''; }
 }
 
-function cached(key,lifetime,loader,keep=()=>true) {
+function cached(key,lifetime,loader,keep=()=>true,pendingKey=key) {
     const hit = cache.get(key);
     if(hit && Date.now()<hit.until){cache.delete(key);cache.set(key,hit);return Promise.resolve(hit.value);}
-    if (pending.has(key)) return pending.get(key);
+    if (pending.has(pendingKey)) return pending.get(pendingKey);
     const job = Promise.resolve().then(loader).then(value => {
         if(!keep(value))return value;
         cache.delete(key);
         cache.set(key, {until: Date.now() + lifetime, value});
         while (cache.size > 96) cache.delete(cache.keys().next().value);
         return value;
-    }).finally(() => pending.delete(key));
-    pending.set(key, job);
+    }).finally(() => pending.delete(pendingKey));
+    pending.set(pendingKey, job);
     return job;
 }
 

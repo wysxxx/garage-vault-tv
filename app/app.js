@@ -90,20 +90,30 @@
   }
 
   // ---------- The television's catalogue service ----------
-  function api(method, params={}) {
+  let nextEditionRequest=0;
+  function api(method, params={}, cancels) {
+    const edition=method==='editions';
+    const timeout=edition ? 45000 : method==='discover' &&
+      (params.values?.['地区']==='国外' || params.values?.['类型']==='综艺') ? 55000 : 26000;
+    if(edition)params={...params,deadline:Date.now()+44000,
+      requestId:Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-'+(++nextEditionRequest)};
     return new Promise((resolve, reject) => {
       let bridge=null,complete=false;
       function done(error,data) {
         if(complete)return;
-        complete=true;clearTimeout(timer);
+        complete=true;clearTimeout(timer);if(cancels)cancels.delete(cancel);
         if(error)reject(error); else resolve(data);
       }
-      const timer=setTimeout(()=>{
-        done(new Error('片源响应超时，可重试或切换片源。'));
+      function cancel(message) {
+        if(complete)return;
+        done(new Error(message || '已取消片源匹配。'));
         if(bridge)try { bridge.cancel(); } catch (_) {}
-      }, method==='discover' && (params.values?.['地区']==='国外' || params.values?.['类型']==='综艺') ? 55000 : 26000);
+        if(edition)api('cancelEditions',{requestId:params.requestId}).catch(()=>{});
+      }
+      const timer=setTimeout(()=>cancel('片源响应超时，可重试或切换片源。'),timeout);
+      if(cancels)cancels.add(cancel);
       if(window.GarageVaultPlatform?.catalog) {
-        Promise.resolve().then(()=>window.GarageVaultPlatform.catalog(method,params)).then(data=>done(null,data),done);
+        Promise.resolve().then(()=>{if(!complete)return window.GarageVaultPlatform.catalog(method,params);}).then(data=>done(null,data),done);
         return;
       }
       if(typeof WebOSServiceBridge!=='function') { done(new Error('电视数据服务未就绪。')); return; }
@@ -1093,10 +1103,10 @@
       if(detailView!==view)return;
       try {
         const result=await api('editions',{source:origin.id,subject:isDiscovery?m.id:m.subject || '',title:m.title,year:m.year,
-          family:isDiscovery ? '' : m.family || ''});
+          family:isDiscovery ? '' : m.family || ''},view.editionCancels);
         if(detailView!==view)return;
         for(const row of result.items)if(row.match && row.playable)addEdition(view,origin.id,row.id,row.title);
-        view.failed.delete(origin.id);
+        if(result.partial)view.failed.add(origin.id);else view.failed.delete(origin.id);
       } catch(_){if(detailView===view)view.failed.add(origin.id);}
       if(detailView!==view)return;
       view.checked.add(origin.id);view.quality.notify();
@@ -1106,6 +1116,8 @@
   function drawDetail() {
     const view=detailView, m=view.movie, isDiscovery=view.source===discoverySource;
     ++version;clearMain();updateHeader();
+    const editionCancels=new Set();view.editionCancels=editionCancels;
+    cleanups.push(()=>{for(const cancel of editionCancels)cancel();});
     const page=el('div','detail');main.append(page);
     view.back=action('back','返回',exitDetail,'detail-back','back-link');
     const hero=el('div','detail-hero');hero.dataset.reveal='top';
