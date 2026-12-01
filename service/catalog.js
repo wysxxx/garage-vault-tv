@@ -8,7 +8,7 @@ const archive=require('./archive');
 const adapters={blender:require('./blender'),loc:require('./loc')};
 const quality=require('./quality');
 function provider(site) {return site.collection ? archive : adapters[site.provider];}
-const {family, areaMatches, yearMatches} = require('./catalog-types');
+const {family, namedFamily, areaMatches, yearMatches} = require('./catalog-types');
 
 function findSource(list, id) {
     const entry = list.find(source => source.id === id);
@@ -31,17 +31,37 @@ async function cms(source, params) {
     return result;
 }
 
+const categoryLifetime=30*60*1000, sourceFamilies=new Map();
+let categoryRevision=0;
+function knownCategories(source) {
+    const snapshot=sourceFamilies.get(source.id);
+    return snapshot && Date.now()<snapshot.until ? snapshot : null;
+}
+
 function categories(source) {
-    return cached('types:' + source.id, 30 * 60 * 1000, async () => {
+    return cached('types:' + source.id, categoryLifetime, async () => {
         const d = await cms(source, {ac:'list', pg:'1'});
         const seen = new Set();
-        return (Array.isArray(d.class) ? d.class : []).flatMap(c => {
+        const classes=(Array.isArray(d.class) ? d.class : []).flatMap(c => {
             if(!c || typeof c!=='object')return [];
             const id = String(c.type_id || ''), name = cleanText(c.type_name, 35);
             if (!/^\d+$/.test(id) || !name || seen.has(id)) return [];
             seen.add(id);
             return [{id, name, parent:String(c.type_pid || '')}];
         });
+        const index=new Map(classes.map(c=>[c.id,c]));
+        const resolved=classes.map(c=>{
+            const visited=new Set();
+            for (let parent=c; parent && !visited.has(parent.id); parent=index.get(parent.parent)) {
+                const group=namedFamily(parent.name);
+                if (group) return {...c,family:group};
+                visited.add(parent.id);
+            }
+            return {...c,family:family(c.name)};
+        });
+        sourceFamilies.set(source.id,{until:Date.now()+categoryLifetime,revision:++categoryRevision,
+            families:new Map(resolved.map(c=>[c.id,c.family]))});
+        return resolved;
     });
 }
 
@@ -54,7 +74,7 @@ function card(source, row) {
         year:cleanText(row.vod_year,12).replace(/^(\d{4})\s*[-–—~]$/,'$1'), kind:cleanText(row.type_name || row.vod_class,45),
         area:cleanText(row.vod_area,70), genre:cleanText(row.vod_class,90),
         subject:/^[1-9]\d{2,13}$/.test(subject) ? subject : '',
-        family:family(row.type_name || row.vod_class)
+        family:knownCategories(source)?.families.get(String(row.type_id)) || family(row.type_name || row.vod_class)
     };
 }
 
@@ -71,12 +91,17 @@ async function browse(p) {
     if(text && source.searchable===false)throw Error('此片源仅开放目录浏览。');
     const category = /^\d{1,10}$/.test(String(p.category || '')) ? String(p.category) : '';
     const key = JSON.stringify(['browse', source.id, category, text, page]);
+    const classRequest=categories(source).catch(()=>[]);
     const [items, classes] = await Promise.all([cached(key, 90000, async () => {
-        const d = await cms(source, {ac:'detail', pg:String(page), wd:text, t:category});
+        const [d, types]=await Promise.all([cms(source,{ac:'detail',pg:String(page),wd:text,t:category}),classRequest]);
+        const families=new Map(types.map(c=>[c.id,c.family]));
         return {page: positive(d.page, page), pages: positive(d.pagecount, page),
-            items:d.list.slice(0,80).map(row => card(source,row)).filter(m => /^\d+$/.test(m.id) && m.title)};
-    }), categories(source).catch(() => [])]);
-    return {...items, classes};
+            items:d.list.slice(0,80).map(row => {
+                const m=card(source,row);
+                return {...m,family:families.get(String(row.type_id)) || namedFamily(m.kind) || families.get(category) || m.family};
+            }).filter(m => /^\d+$/.test(m.id) && m.title)};
+    }), classRequest]);
+    return {...items, classes:classes.map(({family,...category})=>category)};
 }
 
 // A cursor walks every upstream category and page, including rows filed directly
@@ -88,10 +113,10 @@ async function sourcePage(p) {
     if (p.query && source.searchable===false) return {items:[],next:null,total:null,browseOnly:true};
     const filters=p.filters || {}, kind=cleanText(filters.kind,12), query=cleanText(p.query,80);
     let lanes=[''];
+    const classes=kind ? await categories(source) : [];
+    const families=knownCategories(source)?.families;
     if (kind) {
-        const classes=await categories(source);
-        const parents=new Set(classes.filter(c=>family(c.name)===kind).map(c=>c.id));
-        const selected=classes.filter(c=>parents.has(c.id) || parents.has(c.parent) && !family(c.name));
+        const selected=classes.filter(c=>c.family===kind);
         if (selected.length) {
             const genre=cleanText(filters.genre,30);
             function order(c) {
@@ -117,7 +142,8 @@ async function sourcePage(p) {
             normalizedTitle(v).includes(needle)));
         return {more:paging && page<100000 && !(upstreamPage>0 && upstreamPage<page),signature,
             total:Number.isFinite(total) && total>=0 ? total : null,
-            items:relevant.map(row=>({...card(source,row),playable:hasDirect(source,row)})).filter(m=>/^\d+$/.test(m.id) && m.title)};
+            items:relevant.map(row=>({...card(source,row),typeId:String(row.type_id || ''),playable:hasDirect(source,row)}))
+                .filter(m=>/^\d+$/.test(m.id) && m.title)};
     });
     const marks=Object.create(null);
     for(const name of lanes)if(typeof cursor.marks?.[name]==='string')marks[name]=cursor.marks[name];
@@ -130,7 +156,9 @@ async function sourcePage(p) {
         if (!ended.has(lanes[n])) {next={lane:lanes[n],page:page+(n<=index ? 1 : 0),ended:[...ended]};break;}
     }
     if(next && Object.keys(marks).length)next.marks=marks;
-    const items=(repeated?[]:batch.items).filter(m=>
+    const items=(repeated?[]:batch.items).map(({typeId,...m})=>({
+        ...m,family:families?.get(typeId) || namedFamily(m.kind) || families?.get(lane) || family(m.kind) || m.family
+    })).filter(m=>
         (!kind || m.family===kind || !m.family && lane!=='') &&
         (!filters.genre || (m.genre+' '+m.kind).includes(filters.genre)) &&
         areaMatches(filters.area,m.area) && yearMatches(filters.year,m.year));
@@ -174,14 +202,15 @@ async function detail(p) {
     const adapter=provider(source);
     if (adapter) return adapter.detail(source,p);
     if (!/^\d{1,14}$/.test(id)) throw new Error('节目编号无效。');
-    return cached('detail:'+source.id+':'+id, 120000, async () => {
+    const {typeId,...result}=await cached('detail:'+source.id+':'+id, 120000, async () => {
         const d = await cms(source, {ac:'detail', ids:id});
         const row = d.list.find(v => String(v.vod_id) === id);
         if (!row) throw new Error('这个节目已从片源移除。');
         return {...card(source,row), area:cleanText(row.vod_area,60), director:cleanText(row.vod_director,120),
             actors:cleanText(row.vod_actor,200), synopsis:cleanText(row.vod_content || row.vod_blurb,1600),
-            tracks:tracks(source,row)};
+            tracks:tracks(source,row),typeId:String(row.type_id || '')};
     });
+    return {...result,family:knownCategories(source)?.families.get(typeId) || family(result.kind) || result.family};
 }
 
 async function streamQuality(p) {
@@ -209,7 +238,7 @@ async function lookupEditions(p,artworkOnly,cached) {
     const id=String(p.subject || ''), title=cleanText(p.title,120);
     const year=(String(p.year || '').match(/^(?:18|19|20)\d{2}(?!\d)/) || [''])[0];
     if ((id && !/^[1-9]\d{0,13}$/.test(id)) || !title) throw Error('节目资料不完整。');
-    return cached(JSON.stringify(['editions',source.id,id,title,year,p.family || '']),180000,async()=>{
+    return cached(JSON.stringify(['editions',source.id,id,title,year,p.family || '',knownCategories(source)?.revision || 0]),180000,async()=>{
         const result=await cms(source,{ac:'detail',wd:title,pg:'1'});
         function matches(rows) {return rows.map(row=>{
             const movie=card(source,row);

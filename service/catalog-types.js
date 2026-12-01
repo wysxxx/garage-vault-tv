@@ -19,6 +19,12 @@ function family(name) {
     return '';
 }
 
+// Genre names such as 爱情 or 动作片 do not set a category's family when its parent does.
+function namedFamily(name) {
+    const value=family(name);
+    return value==='电影' && !/电影|影片/.test(name) ? '' : value;
+}
+
 function areaMatches(label, area) {
     if (!label) return true;
     const value=String(area || '').replace(/中國/g,'中国').replace(/臺灣|台灣|臺湾/g,'台湾').replace(/澳門/g,'澳门')
@@ -38,4 +44,4 @@ function yearMatches(label, year) {
     return label.endsWith('年代') ? Math.floor(y/10)*10===Number(label.slice(0,4)) : String(y)===label;
 }
 
-module.exports={family,areaMatches,yearMatches};
+module.exports={family,namedFamily,areaMatches,yearMatches};
